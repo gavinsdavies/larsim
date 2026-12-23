@@ -1,3 +1,16 @@
+cet_make_library(SOURCE NucleonDecayAlg.cxx
+  LIBRARIES
+  PUBLIC
+  nusimdata::SimulationBase
+  ${GENIE_LIB_LIST}
+  ROOT::Core
+  ROOT::Physics
+  PRIVATE
+  larcorealg::Geometry
+  CLHEP::Random
+  log4cpp::log4cpp
+)
+
 cet_build_plugin(GENIEGen art::EDProducer
   LIBRARIES PRIVATE
   larcore::Geometry_Geometry_service
@@ -45,6 +58,7 @@ cet_build_plugin(NeutronOsc art::EDProducer
 
 cet_build_plugin(NucleonDecay art::EDProducer
   LIBRARIES PRIVATE
+  larsim::EventGenerator_GENIE
   larcore::Geometry_Geometry_service
   larcoreobj::SummaryData
   nugen::EventGeneratorBase_GENIE

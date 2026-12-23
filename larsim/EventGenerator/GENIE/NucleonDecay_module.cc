@@ -23,14 +23,13 @@
 #include "Framework/Algorithm/AlgFactory.h"
 #include "Framework/EventGen/EventRecord.h"
 #include "Framework/EventGen/EventRecordVisitorI.h"
-#include "Framework/GHEP/GHepParticle.h"
 #include "Framework/ParticleData/PDGLibrary.h"
 #include "Framework/Utils/AppInit.h"
 #include "Physics/NucleonDecay/NucleonDecayMode.h"
 #include "Physics/NucleonDecay/NucleonDecayUtils.h"
 
 // larsoft includes
-#include "nusimdata/SimulationBase/MCParticle.h"
+#include "larsim/EventGenerator/GENIE/NucleonDecayAlg.h"
 #include "nusimdata/SimulationBase/MCTruth.h"
 
 #include "nugen/EventGeneratorBase/GENIE/GENIE2ART.h"
@@ -70,8 +69,7 @@ public:
 private:
   // Declare member data here.
   const genie::EventRecordVisitorI* mcgen;
-  genie::NucleonDecayMode_t gOptDecayMode = genie::kNDNull; // nucleon decay mode
-  int dpdg = 0;
+  nucleondecay::Config fCfg{genie::kNDNull, 0};
   CLHEP::RandFlat flatDist;
 };
 
@@ -95,11 +93,11 @@ evgen::NucleonDecay::NucleonDecay(fhicl::ParameterSet const& p)
     throw cet::exception("NucleonDecay") << "Couldn't instantiate the nucleon decay generator";
   }
   int fDecayMode = p.get<int>("DecayMode");
-  gOptDecayMode = (genie::NucleonDecayMode_t)fDecayMode;
+  fCfg.gOptDecayMode = (genie::NucleonDecayMode_t)fDecayMode;
 
-  if (p.get<int>("DecayedNucleon") > 0) { dpdg = p.get<int>("DecayedNucleon"); }
+  if (p.get<int>("DecayedNucleon") > 0) { fCfg.dpdg = p.get<int>("DecayedNucleon"); }
   else {
-    dpdg = genie::utils::nucleon_decay::DecayedNucleonPdgCode(gOptDecayMode);
+    fCfg.dpdg = genie::utils::nucleon_decay::DecayedNucleonPdgCode(fCfg.gOptDecayMode);
   }
 
   produces<std::vector<simb::MCTruth>>();
@@ -112,80 +110,19 @@ evgen::NucleonDecay::NucleonDecay(fhicl::ParameterSet const& p)
 void evgen::NucleonDecay::produce(art::Event& e)
 {
   // Implementation of required member function here.
-  genie::EventRecord* event = new genie::EventRecord;
-  int target = 1000180400; //Only use argon target
-  int decay = (int)gOptDecayMode;
-  genie::Interaction* interaction = genie::Interaction::NDecay(target, decay, dpdg);
-  event->AttachSummary(interaction);
-
-  // Simulate decay
-  mcgen->ProcessEventRecord(event);
-
-  //  genie::Interaction *inter = event->Summary();
-  //  const genie::InitialState &initState = inter->InitState();
-  //  std::cout<<"initState = "<<initState.AsString()<<std::endl;
-  //  const genie::ProcessInfo &procInfo = inter->ProcInfo();
-  //  std::cout<<"procInfo = "<<procInfo.AsString()<<std::endl;
-  MF_LOG_DEBUG("NucleonDecay") << "Generated event: " << *event;
-
-  std::unique_ptr<std::vector<simb::MCTruth>> truthcol(new std::vector<simb::MCTruth>);
-  simb::MCTruth truth;
-
   art::ServiceHandle<geo::Geometry const> geo;
 
-  // Find boundary of active volume
-  double minx = 1e9;
-  double maxx = -1e9;
-  double miny = 1e9;
-  double maxy = -1e9;
-  double minz = 1e9;
-  double maxz = -1e9;
-  for (auto const& tpc : geo->Iterate<geo::TPCGeo>(geo::CryostatID{0})) {
-    if (minx > tpc.MinX()) minx = tpc.MinX();
-    if (maxx < tpc.MaxX()) maxx = tpc.MaxX();
-    if (miny > tpc.MinY()) miny = tpc.MinY();
-    if (maxy < tpc.MaxY()) maxy = tpc.MaxY();
-    if (minz > tpc.MinZ()) minz = tpc.MinZ();
-    if (maxz < tpc.MaxZ()) maxz = tpc.MaxZ();
-  }
+  // The order of these calls fixes the order of the random draws: GENIE first, then the vertex.
+  auto const event = nucleondecay::simulateDecay(fCfg, *mcgen);
+  MF_LOG_DEBUG("NucleonDecay") << "Generated event: " << *event;
 
-  // Assign vertice position
-  double X0 = flatDist.fire(minx, maxx);
-  double Y0 = flatDist.fire(miny, maxy);
-  double Z0 = flatDist.fire(minz, maxz);
+  auto const bounds = nucleondecay::findVertexBounds(*geo);
+  auto const vertex = nucleondecay::sampleVertex(bounds, flatDist);
 
-  TIter partitr(event);
-  genie::GHepParticle* part = 0;
-  // GHepParticles return units of GeV/c for p.  the V_i are all in fermis
-  // and are relative to the center of the struck nucleus.
-  // add the vertex X/Y/Z to the V_i for status codes 0 and 1
-  int trackid = 0;
-  std::string primary("primary");
-
-  while ((part = dynamic_cast<genie::GHepParticle*>(partitr.Next()))) {
-
-    simb::MCParticle tpart(
-      trackid, part->Pdg(), primary, part->FirstMother(), part->Mass(), part->Status());
-
-    TLorentzVector pos(X0, Y0, Z0, 0);
-    TLorentzVector mom(part->Px(), part->Py(), part->Pz(), part->E());
-    tpart.AddTrajectoryPoint(pos, mom);
-    if (part->PolzIsSet()) {
-      TVector3 polz;
-      part->GetPolarization(polz);
-      tpart.SetPolarization(polz);
-    }
-    tpart.SetRescatter(part->RescatterCode());
-    truth.Add(tpart);
-
-    ++trackid;
-  } // end loop to convert GHepParticles to MCParticles
-  truth.SetOrigin(simb::kUnknown);
-  truthcol->push_back(truth);
+  std::unique_ptr<std::vector<simb::MCTruth>> truthcol(new std::vector<simb::MCTruth>);
+  truthcol->push_back(nucleondecay::makeMCTruth(*event, vertex));
   //FillHistograms(truth);
   e.put(std::move(truthcol));
-
-  delete event;
 }
 
 void evgen::NucleonDecay::beginRun(art::Run& run)
