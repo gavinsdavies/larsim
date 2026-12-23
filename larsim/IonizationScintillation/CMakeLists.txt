@@ -4,6 +4,7 @@ cet_make_library(SOURCE
   ISCalcNESTLAr.cxx
   ISCalcSeparate.cxx
   ISTPC.cxx
+  IonAndScintAlg.cxx
   LIBRARIES
   PUBLIC
   larcorealg::Geometry
