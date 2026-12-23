@@ -1,3 +1,5 @@
+add_subdirectory(GENIE)
+
 cet_transitive_paths(FHICL_DIR BINARY IN_TREE)
 cet_test_env_prepend(FHICL_FILE_PATH ${TRANSITIVE_PATHS_WITH_FHICL_DIR})
 
