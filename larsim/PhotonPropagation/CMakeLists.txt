@@ -16,6 +16,7 @@ cet_make_library(LIBRARY_NAME PhotonVisibilityTypes INTERFACE
 )
 
 cet_make_library(SOURCE
+  PDFastSimPVSAlg.cxx
   PhotonLibrary.cxx
   PhotonLibraryHybrid.cxx
   PhotonPropagationUtils.cxx
@@ -24,8 +25,10 @@ cet_make_library(SOURCE
   LIBRARIES
   PUBLIC
   larsim::PhotonLibraryInterface
+  larsim::PhotonVisibilityTypes
   larcorealg::Geometry
   larcoreobj::geo_vectors
+  lardataobj::Simulation
   fhiclcpp::fhiclcpp
   ROOT::Hist
   ROOT::Physics
