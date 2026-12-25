@@ -79,8 +79,29 @@ cet_build_plugin(POTaccumulator art::EDAnalyzer
   range-v3::range-v3
 )
 
+cet_make_library(LIBRARY_NAME larsim_EventGenerator_RadioGenAlg
+  SOURCE RadioGenAlg.cxx
+  LIBRARIES
+  PUBLIC
+  nusimdata::SimulationBase
+  ROOT::Hist
+  PRIVATE
+  larcorealg::Geometry
+  larcoreobj::geo_vectors
+  lardataalg::DetectorInfo
+  cetlib::cetlib
+  cetlib_except::cetlib_except
+  ROOT::Core
+  ROOT::Geom
+  ROOT::MathCore
+  ROOT::Physics
+  ROOT::RIO
+  CLHEP::Random
+)
+
 cet_build_plugin(RadioGen art::EDProducer
   LIBRARIES PRIVATE
+  larsim::EventGenerator_RadioGenAlg
   larcore::Geometry_Geometry_service
   larcore::ServiceUtil
   lardata::DetectorClocksService
