@@ -71,3 +71,5 @@ cet_test(gensingle HANDBUILT
   DATAFILES gensingle_test.fcl
 )
 endif( mrb_build_dir )
+
+add_subdirectory(CORSIKA)
