@@ -71,3 +71,21 @@ cet_test(gensingle HANDBUILT
   DATAFILES gensingle_test.fcl
 )
 endif( mrb_build_dir )
+
+#
+# Unit tests of the radiological decay generation algorithm
+#
+cet_test(RadioGenAlg_test USE_BOOST_UNIT
+  LIBRARIES PRIVATE
+  larsim::EventGenerator_RadioGenAlg
+  lardataalg::DetectorInfo
+  nusimdata::SimulationBase
+  cetlib_except::cetlib_except
+  CLHEP::Random
+  ROOT::Core
+  ROOT::EG
+  ROOT::Geom
+  ROOT::Hist
+  ROOT::Physics
+  ROOT::RIO
+)
