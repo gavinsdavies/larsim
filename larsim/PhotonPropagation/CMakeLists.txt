@@ -69,8 +69,21 @@ cet_build_plugin(PhotonVisibilityService art::service
   ROOT::Hist
 )
 
+# algorithm of PDFastSimPAR; keep it free of art and of services
+cet_make_library(LIBRARY_NAME larsim_PhotonPropagation_PDFastSimPARAlg
+  SOURCE PDFastSimPARAlg.cxx
+  LIBRARIES
+  PUBLIC
+  lardataobj::Simulation
+  larcoreobj::geo_vectors
+  PRIVATE
+  messagefacility::MF_MessageLogger
+  CLHEP::Random
+)
+
 cet_build_plugin(PDFastSimPAR art::EDProducer
   LIBRARIES PRIVATE
+  larsim::PhotonPropagation_PDFastSimPARAlg
   larsim::PhotonPropagation
   larsim::IonizationScintillation
   larcore::ServiceUtil

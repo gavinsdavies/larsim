@@ -39,6 +39,7 @@
 #include "lardataobj/Simulation/SimPhotons.h"
 #include "larsim/IonizationScintillation/ISTPC.h"
 #include "larsim/PhotonPropagation/OpticalPathTools/OpticalPath.h"
+#include "larsim/PhotonPropagation/PDFastSimPARAlg.h"
 #include "larsim/PhotonPropagation/PropagationTimeModel.h"
 #include "larsim/PhotonPropagation/ScintTimeTools/ScintTime.h"
 #include "larsim/PhotonPropagation/SemiAnalyticalModel.h"
@@ -69,10 +70,9 @@
 
 #include "range/v3/view/enumerate.hpp"
 
-#include <cmath>
 #include <ctime>
-#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace phot {
@@ -143,23 +143,8 @@ namespace phot {
     void produce(art::Event&) override;
 
   private:
-    void detectedNumPhotons(std::vector<int>& DetectedNumPhotons,
-                            const std::vector<double>& OpDetVisibilities,
-                            const int NumPhotons) const;
-
-    void AddOpDetBTR(std::vector<sim::OpDetBacktrackerRecord>& opbtr,
-                     std::vector<int>& ChannelMap,
-                     const sim::OpDetBacktrackerRecord& btr) const;
-    void SimpleAddOpDetBTR(
-      // std::vector<sim::OpDetBacktrackerRecord>& opbtr,
-      std::map<int, sim::OBTRHelper>& opbtr,
-      std::vector<int>& ChannelMap,
-      size_t channel,
-      int trackID,
-      int time,
-      double pos[3],
-      double edeposit,
-      int num_photons = 1);
+    // copies what the algorithm needs from the FHiCL configuration
+    static PDFastSimPARConfig makeAlgConfig(Config const& config);
 
     std::vector<geo::Point_t> opDetCenters() const;
 
@@ -184,21 +169,13 @@ namespace phot {
     const size_t fNOpChannels;
     const std::vector<geo::BoxBoundedGeo> fActiveVolumes;
     const int fNTPC;
-    const std::vector<int> fRestrictedTPCs;
     double fDriftDistance;
     const std::vector<geo::Point_t> fOpDetCenter;
 
     // Module behavior
     const art::InputTag fSimTag;
-    const bool fDoFastComponent;
-    const bool fDoSlowComponent;
-    const bool fDoReflectedLight;
-    const bool fIncludeAnodeReflections;
-    const bool fIncludePropTime;
+    const PDFastSimPARConfig fAlgConfig;
     const bool fGeoPropTimeOnly;
-    const bool fUseLitePhotons;
-    const bool fOpaqueCathode;
-    const bool fOnlyActiveVolume;
     const bool fOnlyOneCryostat;
     const bool fUseXeAbsorption;
   };
@@ -227,18 +204,10 @@ namespace phot {
     , fNOpChannels(fGeom.NOpDets())
     , fActiveVolumes(fISTPC.extractActiveLArVolume(fGeom))
     , fNTPC(fGeom.NTPC())
-    , fRestrictedTPCs(config().RestrictedTPCs())
     , fOpDetCenter(opDetCenters())
     , fSimTag(config().SimulationLabel())
-    , fDoFastComponent(config().DoFastComponent())
-    , fDoSlowComponent(config().DoSlowComponent())
-    , fDoReflectedLight(config().DoReflectedLight())
-    , fIncludeAnodeReflections(config().IncludeAnodeReflections())
-    , fIncludePropTime(config().IncludePropTime())
+    , fAlgConfig(makeAlgConfig(config()))
     , fGeoPropTimeOnly(config().GeoPropTimeOnly())
-    , fUseLitePhotons(config().UseLitePhotons())
-    , fOpaqueCathode(config().OpaqueCathode())
-    , fOnlyActiveVolume(config().OnlyActiveVolume())
     , fOnlyOneCryostat(config().OnlyOneCryostat())
     , fUseXeAbsorption(config().UseXeAbsorption())
   {
@@ -251,19 +220,19 @@ namespace phot {
     fhicl::ParameterSet VISTimingParams;
 
     // Validate configuration options
-    if (fIncludePropTime &&
+    if (fAlgConfig.includePropTime &&
         !config().VUVTiming.get_if_present<fhicl::ParameterSet>(VUVTimingParams)) {
       throw art::Exception(art::errors::Configuration)
         << "Propagation time simulation requested, but VUVTiming not specified."
         << "\n";
     }
-    if ((fDoReflectedLight || fIncludeAnodeReflections) &&
+    if ((fAlgConfig.doReflectedLight || fAlgConfig.includeAnodeReflections) &&
         !config().VISHits.get_if_present<fhicl::ParameterSet>(VISHitsParams)) {
       throw art::Exception(art::errors::Configuration)
         << "Reflected light or anode reflections simulation requested, but VisHits not specified."
         << "\n";
     }
-    if (fDoReflectedLight && fIncludePropTime &&
+    if (fAlgConfig.doReflectedLight && fAlgConfig.includePropTime &&
         !config().VISTiming.get_if_present<fhicl::ParameterSet>(VISTimingParams)) {
       throw art::Exception(art::errors::Configuration)
         << "Reflected light propagation time simulation requested, but VISTiming not specified."
@@ -289,7 +258,7 @@ namespace phot {
     }
 
     mf::LogDebug("PDFastSimPAR") << "Only generating edeps in the following TPCs:";
-    for (const auto& tpc : fRestrictedTPCs)
+    for (const auto& tpc : fAlgConfig.restrictedTPCs)
       mf::LogDebug("PDFastSimPAR") << tpc;
 
     // Initialise the Scintillation Time
@@ -299,14 +268,17 @@ namespace phot {
     fVisibilityModel = std::make_unique<SemiAnalyticalModel>(VUVHitsParams,
                                                              VISHitsParams,
                                                              fOpticalPath,
-                                                             fDoReflectedLight,
-                                                             fIncludeAnodeReflections,
+                                                             fAlgConfig.doReflectedLight,
+                                                             fAlgConfig.includeAnodeReflections,
                                                              fUseXeAbsorption);
 
     // propagation time model
-    if (fIncludePropTime)
-      fPropTimeModel = std::make_unique<PropagationTimeModel>(
-        VUVTimingParams, VISTimingParams, fScintTimeEngine, fDoReflectedLight, fGeoPropTimeOnly);
+    if (fAlgConfig.includePropTime)
+      fPropTimeModel = std::make_unique<PropagationTimeModel>(VUVTimingParams,
+                                                              VISTimingParams,
+                                                              fScintTimeEngine,
+                                                              fAlgConfig.doReflectedLight,
+                                                              fGeoPropTimeOnly);
 
     {
       mf::LogInfo("PDFastSimPAR") << "PDFastSimPAR: active volume boundaries from "
@@ -317,11 +289,11 @@ namespace phot {
       }
     }
 
-    if (fUseLitePhotons) {
+    if (fAlgConfig.useLitePhotons) {
       mf::LogInfo("PDFastSimPAR") << "Using Lite Photons";
       produces<std::vector<sim::SimPhotonsLite>>();
       produces<std::vector<sim::OpDetBacktrackerRecord>>();
-      if (fDoReflectedLight) {
+      if (fAlgConfig.doReflectedLight) {
         mf::LogInfo("PDFastSimPAR") << "Storing Reflected Photons";
         produces<std::vector<sim::SimPhotonsLite>>("Reflected");
         produces<std::vector<sim::OpDetBacktrackerRecord>>("Reflected");
@@ -330,7 +302,7 @@ namespace phot {
     else {
       mf::LogInfo("PDFastSimPAR") << "Using Sim Photons";
       produces<std::vector<sim::SimPhotons>>();
-      if (fDoReflectedLight) {
+      if (fAlgConfig.doReflectedLight) {
         mf::LogInfo("PDFastSimPAR") << "Storing Reflected Photons";
         produces<std::vector<sim::SimPhotons>>("Reflected");
       }
@@ -348,384 +320,107 @@ namespace phot {
   }
 
   //......................................................................
+  PDFastSimPARConfig PDFastSimPAR::makeAlgConfig(Config const& config)
+  {
+    PDFastSimPARConfig cfg;
+    cfg.doFastComponent = config.DoFastComponent();
+    cfg.doSlowComponent = config.DoSlowComponent();
+    cfg.doReflectedLight = config.DoReflectedLight();
+    cfg.includeAnodeReflections = config.IncludeAnodeReflections();
+    cfg.includePropTime = config.IncludePropTime();
+    cfg.useLitePhotons = config.UseLitePhotons();
+    cfg.opaqueCathode = config.OpaqueCathode();
+    cfg.onlyActiveVolume = config.OnlyActiveVolume();
+    cfg.restrictedTPCs = config.RestrictedTPCs();
+    return cfg;
+  }
+
+  //......................................................................
   void PDFastSimPAR::produce(art::Event& event)
   {
     mf::LogTrace("PDFastSimPAR") << "PDFastSimPAR Module Producer"
                                  << "EventID: " << event.event();
 
-    std::vector<int> PDChannelToSOCMapDirect(fNOpChannels, -1);  // Where each OpChan is.
-    std::vector<int> PDChannelToSOCMapReflect(fNOpChannels, -1); // Where each OpChan is.
-
-    // SimPhotonsLite
-    auto phlit = std::make_unique<std::vector<sim::SimPhotonsLite>>();
-    auto opbtr = std::make_unique<std::vector<sim::OpDetBacktrackerRecord>>();
-    auto phlit_ref = std::make_unique<std::vector<sim::SimPhotonsLite>>();
-    auto opbtr_ref = std::make_unique<std::vector<sim::OpDetBacktrackerRecord>>();
-
-    //Helpers holding maps
-    std::map<int, sim::OBTRHelper> opbtr_helper, opbtr_helper_ref;
-
-    auto& dir_phlitcol(*phlit);
-    auto& ref_phlitcol(*phlit_ref);
-    // SimPhotons
-    auto phot = std::make_unique<std::vector<sim::SimPhotons>>();
-    auto phot_ref = std::make_unique<std::vector<sim::SimPhotons>>();
-    auto& dir_photcol(*phot);
-    auto& ref_photcol(*phot_ref);
-    if (fUseLitePhotons) {
-      dir_phlitcol.resize(fNOpChannels);
-      ref_phlitcol.resize(fNOpChannels);
-      for (unsigned int i = 0; i < fNOpChannels; i++) {
-        dir_phlitcol[i].OpChannel = i;
-        ref_phlitcol[i].OpChannel = i;
-      }
-    }
-    else { // SimPhotons
-      dir_photcol.resize(fNOpChannels);
-      ref_photcol.resize(fNOpChannels);
-      for (unsigned int i = 0; i < fNOpChannels; i++) {
-        dir_photcol[i].fOpChannel = i;
-        ref_photcol[i].fOpChannel = i;
-      }
-    }
-
-    art::Handle<std::vector<sim::SimEnergyDeposit>> edepHandle;
-    if (!event.getByLabel(fSimTag, edepHandle)) {
+    auto const edepHandle = event.getHandle<std::vector<sim::SimEnergyDeposit>>(fSimTag);
+    if (!edepHandle) {
       mf::LogError("PDFastSimPAR") << "PDFastSimPAR Module Cannot getByLabel: " << fSimTag;
       return;
     }
 
-    auto const& edeps = edepHandle;
+    auto const& edeps = *edepHandle;
 
-    int num_points = 0;
-    int num_fastph = 0;
-    int num_slowph = 0;
-    int num_fastdp = 0;
-    int num_slowdp = 0;
+    // what the algorithm needs from the geometry and from the visibility model
+    PDFastSimPARModels models;
+    models.isInActiveVolume = [this](geo::Point_t const& scintPoint) {
+      return fISTPC.isScintInActiveVolume(scintPoint);
+    };
+    models.tpcNumber = [this](geo::Point_t const& scintPoint) -> int {
+      return fGeom.PositionToTPCID(scintPoint).TPC;
+    };
+    models.directVisibilities = [this](std::vector<double>& visibilities,
+                                       geo::Point_t const& scintPoint) {
+      fVisibilityModel->detectedDirectVisibilities(visibilities, scintPoint);
+    };
+    models.reflectedVisibilities =
+      [this](std::vector<double>& visibilities, geo::Point_t const& scintPoint, bool anodeMode) {
+        fVisibilityModel->detectedReflectedVisibilities(visibilities, scintPoint, anodeMode);
+      };
 
-    mf::LogTrace("PDFastSimPAR") << "Creating SimPhotonsLite/SimPhotons from " << (*edeps).size()
+    // fPropTimeModel exists only with IncludePropTime, and is used only then
+    PropagationTimeFunction const propagationTime = [this](std::vector<double>& arrivalTimes,
+                                                           geo::Point_t const& scintPoint,
+                                                           size_t opChannel,
+                                                           bool reflected) {
+      fPropTimeModel->propagationTime(arrivalTimes, scintPoint, opChannel, reflected);
+    };
+
+    mf::LogTrace("PDFastSimPAR") << "Creating SimPhotonsLite/SimPhotons from " << edeps.size()
                                  << " energy deposits\n";
 
-    std::map<int, size_t> skipped_edeps;
+    PDFastSimPARResult result = simulatePhotonsPAR(fAlgConfig,
+                                                   edeps,
+                                                   fOpDetCenter,
+                                                   models,
+                                                   *fOpticalPath,
+                                                   propagationTime,
+                                                   *fScintTime,
+                                                   *fRandPoissPhot);
 
-    for (auto const& edepi : *edeps) {
+    mf::LogTrace("PDFastSimPAR") << "Total points: " << result.numPoints
+                                 << ", total fast photons: " << result.numFastPhotons
+                                 << ", total slow photons: " << result.numSlowPhotons
+                                 << "\ndetected fast photons: " << result.numDetectedFastPhotons
+                                 << ", detected slow photons: " << result.numDetectedSlowPhotons;
 
-      if (!(num_points % 1000)) {
-        mf::LogTrace("PDFastSimPAR")
-          << "SimEnergyDeposit: " << num_points << " " << edepi.TrackID() << " " << edepi.Energy()
-          << "\nStart: " << edepi.Start() << "\nEnd: " << edepi.End()
-          << "\nNF: " << edepi.NumFPhotons() << "\nNS: " << edepi.NumSPhotons()
-          << "\nSYR: " << edepi.ScintYieldRatio() << "\n";
-      }
-      num_points++;
-
-      int nphot_fast = edepi.NumFPhotons();
-      int nphot_slow = edepi.NumSPhotons();
-
-      num_fastph += nphot_fast;
-      num_slowph += nphot_slow;
-
-      if (!((nphot_fast > 0 && fDoFastComponent) || (nphot_slow > 0 && fDoSlowComponent))) continue;
-
-      int trackID = edepi.TrackID();
-      int nphot = edepi.NumPhotons();
-      double edeposit = edepi.Energy() / nphot;
-      double pos[3] = {edepi.MidPointX(), edepi.MidPointY(), edepi.MidPointZ()};
-      geo::Point_t const ScintPoint = {pos[0], pos[1], pos[2]};
-
-      //Check if we're within the active volume and sim or skip accordingly
-      if (fOnlyActiveVolume && !fISTPC.isScintInActiveVolume(ScintPoint)) continue;
-
-      //If we're in the active volume (and we want to simulate within it),
-      //check which TPC we're in and whether we want to simulate within that TPC
-      int scint_point_TPC = fGeom.PositionToTPCID(ScintPoint).TPC;
-      auto in_valid_TPC =
-        ((fRestrictedTPCs.size() == 0) || //If no TPCs specified, simulate in all
-         std::find(fRestrictedTPCs.begin(), fRestrictedTPCs.end(), scint_point_TPC) !=
-           fRestrictedTPCs.end());
-      if (fOnlyActiveVolume && !(in_valid_TPC)) {
-        skipped_edeps[scint_point_TPC]++;
-
-        continue;
-      }
-
-      // direct light
-      std::vector<int> DetectedNumFast(fNOpChannels);
-      std::vector<int> DetectedNumSlow(fNOpChannels);
-
-      std::vector<double> OpDetVisibilities;
-      fVisibilityModel->detectedDirectVisibilities(OpDetVisibilities, ScintPoint);
-      detectedNumPhotons(DetectedNumFast, OpDetVisibilities, nphot_fast);
-      detectedNumPhotons(DetectedNumSlow, OpDetVisibilities, nphot_slow);
-
-      if (fIncludeAnodeReflections) {
-        std::vector<int> AnodeDetectedNumFast(fNOpChannels);
-        std::vector<int> AnodeDetectedNumSlow(fNOpChannels);
-
-        std::vector<double> OpDetVisibilitiesAnode;
-        fVisibilityModel->detectedReflectedVisibilities(OpDetVisibilitiesAnode, ScintPoint, true);
-        detectedNumPhotons(AnodeDetectedNumFast, OpDetVisibilitiesAnode, nphot_fast);
-        detectedNumPhotons(AnodeDetectedNumSlow, OpDetVisibilitiesAnode, nphot_slow);
-
-        // add to existing count
-        for (size_t i = 0; i < AnodeDetectedNumFast.size(); ++i) {
-          DetectedNumFast[i] += AnodeDetectedNumFast[i];
-        }
-        for (size_t i = 0; i < AnodeDetectedNumSlow.size(); ++i) {
-          DetectedNumSlow[i] += AnodeDetectedNumSlow[i];
-        }
-      }
-
-      // reflected light, if enabled
-      std::vector<int> ReflDetectedNumFast(fNOpChannels);
-      std::vector<int> ReflDetectedNumSlow(fNOpChannels);
-      if (fDoReflectedLight) {
-        std::vector<double> OpDetVisibilitiesRefl;
-        fVisibilityModel->detectedReflectedVisibilities(OpDetVisibilitiesRefl, ScintPoint, false);
-        detectedNumPhotons(ReflDetectedNumFast, OpDetVisibilitiesRefl, nphot_fast);
-        detectedNumPhotons(ReflDetectedNumSlow, OpDetVisibilitiesRefl, nphot_slow);
-      }
-
-      // loop through direct photons then reflected photons cases
-      size_t DoReflected = (fDoReflectedLight) ? 1 : 0;
-      for (size_t Reflected = 0; Reflected <= DoReflected; ++Reflected) {
-        for (size_t channel = 0; channel < fNOpChannels; channel++) {
-
-          if (fOpaqueCathode && !fOpticalPath->isOpDetVisible(ScintPoint, fOpDetCenter[channel]))
-            continue;
-
-          int ndetected_fast = DetectedNumFast[channel];
-          int ndetected_slow = DetectedNumSlow[channel];
-          if (Reflected) {
-            ndetected_fast = ReflDetectedNumFast[channel];
-            ndetected_slow = ReflDetectedNumSlow[channel];
-          }
-          if (!((ndetected_fast > 0 && fDoFastComponent) ||
-                (ndetected_slow > 0 && fDoSlowComponent)))
-            continue;
-
-          // calculate propagation time, does not matter whether fast or slow photon
-          std::vector<double> transport_time;
-          if (fIncludePropTime) {
-            transport_time.resize(ndetected_fast + ndetected_slow);
-            fPropTimeModel->propagationTime(transport_time, ScintPoint, channel, Reflected);
-          }
-
-          // SimPhotonsLite case
-          if (fUseLitePhotons) {
-            if (ndetected_fast > 0 && fDoFastComponent) {
-              int n = ndetected_fast;
-              num_fastdp += n;
-              for (int i = 0; i < n; ++i) {
-                // calculates the time at which the photon was produced
-                double dtime = edepi.StartT() + fScintTime->fastScintTime();
-                if (fIncludePropTime) dtime += transport_time[i];
-
-                int time = static_cast<int>(std::round(dtime));
-                if (Reflected) {
-                  ++ref_phlitcol[channel].DetectedPhotons[time];
-                  SimpleAddOpDetBTR(
-                    // *opbtr_ref, PDChannelToSOCMapReflect, channel, trackID, time, pos, edeposit, 1);
-                    opbtr_helper_ref,
-                    PDChannelToSOCMapReflect,
-                    channel,
-                    trackID,
-                    time,
-                    pos,
-                    edeposit,
-                    1);
-                }
-                else {
-                  ++dir_phlitcol[channel].DetectedPhotons[time];
-                  SimpleAddOpDetBTR(
-                    // *opbtr, PDChannelToSOCMapDirect, channel, trackID, time, pos, edeposit, 1);
-                    opbtr_helper,
-                    PDChannelToSOCMapDirect,
-                    channel,
-                    trackID,
-                    time,
-                    pos,
-                    edeposit,
-                    1);
-                }
-              }
-            }
-            if (ndetected_slow > 0 && fDoSlowComponent) {
-              int n = ndetected_slow;
-              num_slowdp += n;
-              for (int i = 0; i < n; ++i) {
-                // calculates the time at which the photon was produced
-                double dtime = edepi.StartT() + fScintTime->slowScintTime();
-                if (fIncludePropTime) dtime += transport_time[ndetected_fast + i];
-                int time = static_cast<int>(std::round(dtime));
-                if (Reflected) {
-                  ++ref_phlitcol[channel].DetectedPhotons[time];
-                  SimpleAddOpDetBTR(
-                    // *opbtr_ref, PDChannelToSOCMapReflect, channel, trackID, time, pos, edeposit, 1);
-                    opbtr_helper_ref,
-                    PDChannelToSOCMapReflect,
-                    channel,
-                    trackID,
-                    time,
-                    pos,
-                    edeposit,
-                    1);
-                }
-                else {
-                  ++dir_phlitcol[channel].DetectedPhotons[time];
-                  SimpleAddOpDetBTR(
-                    // *opbtr, PDChannelToSOCMapDirect, channel, trackID, time, pos, edeposit, 1);
-                    opbtr_helper,
-                    PDChannelToSOCMapDirect,
-                    channel,
-                    trackID,
-                    time,
-                    pos,
-                    edeposit,
-                    1);
-                }
-              }
-            }
-          }
-          // SimPhotons case
-          else {
-            sim::OnePhoton photon;
-            photon.SetInSD = false;
-            photon.InitialPosition = edepi.End();
-            photon.MotherTrackID = edepi.TrackID();
-            if (Reflected)
-              photon.Energy = 2.9 * CLHEP::eV; // 430 nm
-            else
-              photon.Energy = 9.7 * CLHEP::eV; // 128 nm
-            // TODO: un-hardcode and add another energy for Xe scintillation
-            if (ndetected_fast > 0 && fDoFastComponent) {
-              int n = ndetected_fast;
-              num_fastdp += n;
-              for (int i = 0; i < n; ++i) {
-                // calculates the time at which the photon was produced
-                double dtime = edepi.StartT() + fScintTime->fastScintTime();
-                if (fIncludePropTime) dtime += transport_time[i];
-                photon.Time = dtime;
-                if (Reflected)
-                  ref_photcol[channel].insert(ref_photcol[channel].end(), 1, photon);
-                else
-                  dir_photcol[channel].insert(dir_photcol[channel].end(), 1, photon);
-              }
-            }
-            if (ndetected_slow > 0 && fDoSlowComponent) {
-              int n = ndetected_slow;
-              num_slowdp += n;
-              for (int i = 0; i < n; ++i) {
-                double dtime = edepi.StartT() + fScintTime->slowScintTime();
-                if (fIncludePropTime) dtime += transport_time[ndetected_fast + i];
-                photon.Time = dtime;
-                if (Reflected)
-                  ref_photcol[channel].insert(ref_photcol[channel].end(), 1, photon);
-                else
-                  dir_photcol[channel].insert(dir_photcol[channel].end(), 1, photon);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    mf::LogTrace("PDFastSimPAR") << "Total points: " << num_points
-                                 << ", total fast photons: " << num_fastph
-                                 << ", total slow photons: " << num_slowph
-                                 << "\ndetected fast photons: " << num_fastdp
-                                 << ", detected slow photons: " << num_slowdp;
-
+    // Only the titles: the lists that should follow them have always been empty, because
+    // they were printed before the records were filled.
     mf::LogDebug("PDFastSimPAR") << "Number of entries in opbtrs";
-    for (auto& iopbtr : *opbtr) {
-      mf::LogDebug("PDFastSimPAR")
-        << "OpDet: " << iopbtr.OpDetNum() << " " << iopbtr.timePDclockSDPsMap().size();
-    }
     mf::LogDebug("PDFastSimPAR") << "Number of entries in opbtrs refelected";
-    for (auto& iopbtr : *opbtr_ref) {
-      mf::LogDebug("PDFastSimPAR")
-        << "OpDet: " << iopbtr.OpDetNum() << " " << iopbtr.timePDclockSDPsMap().size();
-    }
 
-    for (const auto& [tpc, nskipped] : skipped_edeps) {
+    for (const auto& [tpc, nskipped] : result.skippedDeposits) {
       mf::LogDebug("PDFastSimPAR") << "Skipped " << nskipped << " edeps in TPC " << tpc;
     }
 
-    if (fUseLitePhotons) {
-
-      for (auto& iopbtr : opbtr_helper) {
-        opbtr->emplace_back(iopbtr.second);
-      }
-
-      event.put(move(phlit));
-      event.put(move(opbtr));
-      if (fDoReflectedLight) {
-        for (auto& iopbtr : opbtr_helper_ref) {
-          opbtr_ref->emplace_back(iopbtr.second);
-        }
-        event.put(move(phlit_ref), "Reflected");
-        event.put(move(opbtr_ref), "Reflected");
+    if (fAlgConfig.useLitePhotons) {
+      event.put(std::make_unique<std::vector<sim::SimPhotonsLite>>(std::move(result.photonsLite)));
+      event.put(std::make_unique<std::vector<sim::OpDetBacktrackerRecord>>(
+        std::move(result.backtrackerRecords)));
+      if (fAlgConfig.doReflectedLight) {
+        event.put(std::make_unique<std::vector<sim::SimPhotonsLite>>(
+                    std::move(result.photonsLiteReflected)),
+                  "Reflected");
+        event.put(std::make_unique<std::vector<sim::OpDetBacktrackerRecord>>(
+                    std::move(result.backtrackerRecordsReflected)),
+                  "Reflected");
       }
     }
     else {
-      event.put(move(phot));
-      if (fDoReflectedLight) { event.put(move(phot_ref), "Reflected"); }
-    }
-
-    return;
-  }
-
-  //......................................................................
-  void PDFastSimPAR::AddOpDetBTR(std::vector<sim::OpDetBacktrackerRecord>& opbtr,
-                                 std::vector<int>& ChannelMap,
-                                 const sim::OpDetBacktrackerRecord& btr) const
-  {
-    int iChan = btr.OpDetNum();
-    if (ChannelMap[iChan] < 0) {
-      ChannelMap[iChan] = opbtr.size();
-      opbtr.emplace_back(std::move(btr));
-    }
-    else {
-      size_t idtest = ChannelMap[iChan];
-      auto const& timePDclockSDPsMap = btr.timePDclockSDPsMap();
-      for (auto const& timePDclockSDP : timePDclockSDPsMap) {
-        for (auto const& sdp : timePDclockSDP.second) {
-          double xyz[3] = {sdp.x, sdp.y, sdp.z};
-          opbtr.at(idtest).AddScintillationPhotons(
-            sdp.trackID, timePDclockSDP.first, sdp.numPhotons, xyz, sdp.energy);
-        }
+      event.put(std::make_unique<std::vector<sim::SimPhotons>>(std::move(result.photons)));
+      if (fAlgConfig.doReflectedLight) {
+        event.put(
+          std::make_unique<std::vector<sim::SimPhotons>>(std::move(result.photonsReflected)),
+          "Reflected");
       }
-    }
-  }
-
-  void PDFastSimPAR::SimpleAddOpDetBTR( //std::vector<sim::OpDetBacktrackerRecord>& opbtr,
-    std::map<int, sim::OBTRHelper>& opbtr,
-    std::vector<int>& ChannelMap,
-    size_t channel,
-    int trackID,
-    int time,
-    double pos[3],
-    double edeposit,
-    int num_photons)
-  {
-    if (ChannelMap[channel] < 0) {
-      ChannelMap[channel] = opbtr.size();
-      // opbtr.push_back(sim::OpDetBacktrackerRecord(channel));
-      opbtr.emplace(channel, channel);
-    }
-    // size_t idtest = ChannelMap[channel];
-    // opbtr.at(idtest).AddScintillationPhotonsToMap(trackID, time, num_photons, pos, edeposit);
-    opbtr.at(channel).AddScintillationPhotonsToMap(trackID, time, num_photons, pos, edeposit);
-  }
-
-  //......................................................................
-  // calculates number of photons detected given visibility and emitted number of photons
-  void PDFastSimPAR::detectedNumPhotons(std::vector<int>& DetectedNumPhotons,
-                                        const std::vector<double>& OpDetVisibilities,
-                                        const int NumPhotons) const
-  {
-    for (size_t i = 0; i < OpDetVisibilities.size(); ++i) {
-      DetectedNumPhotons[i] = fRandPoissPhot->fire(OpDetVisibilities[i] * NumPhotons);
     }
   }
 
