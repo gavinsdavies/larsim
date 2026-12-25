@@ -1,5 +1,19 @@
+cet_make_library(SOURCE CORSIKAGenAlg.cxx
+  LIBRARIES
+  PUBLIC
+  nusimdata::SimulationBase
+  ROOT::Core
+  PRIVATE
+  cetlib_except::cetlib_except
+  ROOT::EG
+  ROOT::Physics
+  CLHEP::Random
+  SQLite::SQLite3
+)
+
 cet_build_plugin(CORSIKAGen art::EDProducer
   LIBRARIES PRIVATE
+  larsim::EventGenerator_CORSIKA
   larcore::Geometry_Geometry_service
   larcorealg::Geometry
   larcoreobj::SummaryData
