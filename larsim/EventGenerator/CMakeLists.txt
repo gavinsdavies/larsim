@@ -26,8 +26,24 @@ cet_build_plugin(FileMuons art::EDProducer
   ROOT::RIO
 )
 
+cet_make_library(LIBRARY_NAME larsim_EventGenerator_LightSourceAlg
+  SOURCE LightSourceAlg.cxx
+  LIBRARIES
+  PUBLIC
+  larcoreobj::geo_vectors
+  nusimdata::SimulationBase
+  PRIVATE
+  messagefacility::MF_MessageLogger
+  cetlib::cetlib
+  ROOT::Core
+  ROOT::Geom
+  ROOT::Physics
+  CLHEP::Random
+)
+
 cet_build_plugin(LightSource art::EDProducer
   LIBRARIES PRIVATE
+  larsim::EventGenerator_LightSourceAlg
   larsim::PhotonPropagation_PhotonVisibilityService_service
   larsim::Simulation
   larcore::Geometry_Geometry_service

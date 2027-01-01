@@ -77,12 +77,11 @@
  */
 
 // C++ includes.
-#include <cassert>
-#include <cmath>
 #include <fstream>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility> // std::move()
 #include <vector>
 
 // ART includes
@@ -93,7 +92,6 @@
 #include "art/Framework/Services/Registry/ServiceHandle.h"
 #include "art_root_io/TFileService.h"
 #include "canvas/Utilities/Exception.h"
-#include "cetlib/pow.h" // cet::square()
 #include "cetlib_except/exception.h"
 #include "fhiclcpp/ParameterSet.h"
 #include "messagefacility/MessageLogger/MessageLogger.h"
@@ -111,19 +109,18 @@
 #include "larcorealg/Geometry/GeometryCore.h"
 #include "larcoreobj/SimpleTypesAndConstants/geo_vectors.h"
 #include "larcoreobj/SummaryData/RunData.h"
+#include "larsim/EventGenerator/LightSourceAlg.h"
 #include "larsim/PhotonPropagation/PhotonVisibilityService.h"
 #include "larsim/Simulation/PhotonVoxels.h"
 
 #include "TGeoManager.h"
 #include "TGeoMaterial.h"
-#include "TGeoNavigator.h"
 #include "TList.h"
 #include "TLorentzVector.h"
 #include "TTree.h"
 #include "TVector3.h"
 
-#include "CLHEP/Random/RandFlat.h"
-#include "CLHEP/Random/RandGaussQ.h"
+#include "CLHEP/Random/RandomEngine.h"
 
 namespace evgen {
 
@@ -136,52 +133,16 @@ namespace evgen {
     void beginRun(art::Run& run);
 
   private:
-    /// Filters a point according to the material at that point.
-    class MaterialPointFilter {
-    public:
-      /// Constructor: sets up the filter configuration.
-      MaterialPointFilter(geo::GeometryCore const& geom,
-                          std::set<std::string> const& materialNames);
-
-      ~MaterialPointFilter();
-
-      // @{
-      /// Returns whether the specified `point` can be accepted.
-      bool accept(geo::Point_t const& point);
-      bool operator()(geo::Point_t const& point) { return accept(point); }
-      // @}
-
-    private:
-      TGeoManager* fManager = nullptr;     ///< ROOT geometry manager.
-      TGeoNavigator* fNavigator = nullptr; ///< Our own ROOT geometry navigator.
-
-      /// Names of materials to select.
-      std::set<std::string> const& fMaterials;
-
-      /// Returns a pointer to the material of the volume at specified `point`.
-      TGeoMaterial const* materialAt(geo::Point_t const& point);
-
-      /// Returns a pointer to the material with the specified `name`.
-      TGeoMaterial const* findMaterial(std::string const& name) const;
-
-    }; // MaterialPointFilter
-
     simb::MCTruth Sample();
 
     /// Throws an exception if any of the configured materials is not present.
     void checkMaterials() const;
-
-    /// Reads from `fInputFile` all other parameters in one line.
-    /// @return whether all reading were successful (`ifstream::good()`).
-    bool readParametersFromInputFile();
 
     // for c2: fSeed is unused
     //int               fSeed;              //random number seed
     std::string fVersion; //version of the configuration
 
     // Flags to mark module modes
-    static const int kUNIF = 0;
-    static const int kGAUS = 1;
     static const int kFILE = 0;
     static const int kSCAN = 1;
 
@@ -199,9 +160,8 @@ namespace evgen {
     // Parameters loaded from config - both modes
     int fSourceMode; // Mode to run in - scan or file
     bool fFillTree;  // Do we want to create a TTree of shot particles?
-    int fPosDist;    //
-    int fTDist;      // Random distributions to use : 1= gauss, 0= uniform
-    int fPDist;      //
+    // Random distributions to use for position, time and momentum
+    LightSourceDistributions fDistributions;
 
     /// Names of materials to consider scintillation from.
     std::set<std::string> const fSelectedMaterials;
@@ -223,20 +183,12 @@ namespace evgen {
     bool fUseCustomRegion;
 
     // Parameters used to shoot in distributions
-    geo::Point_t fCenter; ///< Central position of source [cm]
-    bool fPointSource;    // Point-like light source in fCenter
-    double fT;            // central t position of source
-    double fSigmaX;       // x width
-    double fSigmaY;       // y width
-    double fSigmaZ;       // z width
-    double fSigmaT;       // t width
-    double fP;            // central momentm of photon
-    double fSigmaP;       // mom width;
+    // Do not initialize or reorder: in file mode `fSource.pointSource`, `fFirstVoxel` and
+    // `fLastVoxel` are read without ever being set (as is `fEvID`, in both modes), so their
+    // values depend on the layout of this class.
+    LightSourceParameters fSource;
 
-    // Number of photons per event
-    int fN; // number of photons per event
-
-    /// Maximum number of attempted samplings (factor on top of `fN`).
+    /// Maximum number of attempted samplings (factor on top of `fSource.n`).
     double const fNMaxF;
 
     int fFirstVoxel;
@@ -265,9 +217,7 @@ namespace evgen {
     : art::EDProducer{pset}
     , fSourceMode{pset.get<int>("SourceMode")}
     , fFillTree{pset.get<bool>("FillTree")}
-    , fPosDist{pset.get<int>("PosDist")}
-    , fTDist{pset.get<int>("TDist")}
-    , fPDist{pset.get<int>("PDist")}
+    , fDistributions{pset.get<int>("PosDist"), pset.get<int>("TDist"), pset.get<int>("PDist")}
     , fSelectedMaterials{makeSet(pset.get<std::vector<std::string>>("SelectMaterials", {}))}
     , fNMaxF{pset.get<double>("NMaxFactor", 100.0)}
     // create a default random engine; obtain the random seed from NuRandomService,
@@ -290,18 +240,18 @@ namespace evgen {
       fInputFile.getline(fDummyString, 256);
     }
     else if (fSourceMode == kSCAN) {
-      fT = pset.get<double>("T0");
-      fSigmaT = pset.get<double>("SigmaT");
-      fN = pset.get<int>("N");
+      fSource.t = pset.get<double>("T0");
+      fSource.sigmaT = pset.get<double>("SigmaT");
+      fSource.n = pset.get<int>("N");
 
       fFirstVoxel = pset.get<int>("FirstVoxel");
       fLastVoxel = pset.get<int>("LastVoxel");
 
-      fP = pset.get<double>("P");
-      fSigmaP = pset.get<double>("SigmaP");
+      fSource.p = pset.get<double>("P");
+      fSource.sigmaP = pset.get<double>("SigmaP");
 
       fUseCustomRegion = pset.get<bool>("UseCustomRegion");
-      fPointSource = pset.get<bool>("PointSource", false);
+      fSource.pointSource = pset.get<bool>("PointSource", false);
 
       if (fUseCustomRegion) {
         fRegionMin = pset.get<std::vector<double>>("RegionMin");
@@ -336,9 +286,9 @@ namespace evgen {
 
       // Set distribution widths to voxel size
 
-      fSigmaX = fThePhotonVoxelDef.GetVoxelSize().X() / 2.0;
-      fSigmaY = fThePhotonVoxelDef.GetVoxelSize().Y() / 2.0;
-      fSigmaZ = fThePhotonVoxelDef.GetVoxelSize().Z() / 2.0;
+      fSource.sigmaX = fThePhotonVoxelDef.GetVoxelSize().X() / 2.0;
+      fSource.sigmaY = fThePhotonVoxelDef.GetVoxelSize().Y() / 2.0;
+      fSource.sigmaZ = fThePhotonVoxelDef.GetVoxelSize().Z() / 2.0;
 
       // Get number of voxels we will step through
 
@@ -347,7 +297,8 @@ namespace evgen {
       if (fLastVoxel < 0) fLastVoxel = fVoxelCount;
 
       mf::LogVerbatim("LightSource") << "Light Source : Determining voxel params : " << fVoxelCount
-                                     << " " << fSigmaX << " " << fSigmaY << " " << fSigmaZ;
+                                     << " " << fSource.sigmaX << " " << fSource.sigmaY << " "
+                                     << fSource.sigmaZ;
     }
     else {
       throw cet::exception("LightSource")
@@ -384,7 +335,7 @@ namespace evgen {
       //  Each event, read coordinates of gun and number of photons to shoot from file
 
       // read in one line
-      if (!readParametersFromInputFile()) {
+      if (!readLightSourceParameters(fInputFile, fSource)) {
         // Loop file if required
         mf::LogWarning("LightSource") << "EVGEN Light Source : Warning, reached end of file,"
                                       << " looping back to beginning";
@@ -392,20 +343,20 @@ namespace evgen {
         fInputFile.seekg(0, std::ios::beg);
         fInputFile.getline(fDummyString, 256);
 
-        if (!readParametersFromInputFile()) {
+        if (!readLightSourceParameters(fInputFile, fSource)) {
           throw cet::exception("LightSource")
             << "EVGEN Light Source : File error in " << fFileName << "\n";
         }
       }
 
-      fThePhotonVoxelDef = sim::PhotonVoxelDef(fCenter.X() - fSigmaX,
-                                               fCenter.X() + fSigmaX,
+      fThePhotonVoxelDef = sim::PhotonVoxelDef(fSource.center.X() - fSource.sigmaX,
+                                               fSource.center.X() + fSource.sigmaX,
                                                1,
-                                               fCenter.Y() - fSigmaY,
-                                               fCenter.Y() + fSigmaY,
+                                               fSource.center.Y() - fSource.sigmaY,
+                                               fSource.center.Y() + fSource.sigmaY,
                                                1,
-                                               fCenter.Z() - fSigmaZ,
-                                               fCenter.Z() + fSigmaZ,
+                                               fSource.center.Z() - fSource.sigmaZ,
+                                               fSource.center.Z() + fSource.sigmaZ,
                                                1);
 
       fCurrentVoxel = 0;
@@ -413,7 +364,7 @@ namespace evgen {
     else if (fSourceMode == kSCAN) {
       //  Step through detector using a number of steps provided in the config file
       //  firing a constant number of photons from each point
-      fCenter = fThePhotonVoxelDef.GetPhotonVoxel(fCurrentVoxel).GetCenter();
+      fSource.center = fThePhotonVoxelDef.GetPhotonVoxel(fCurrentVoxel).GetCenter();
     }
     else {
       //  Neither file or scan mode, probably a config file error
@@ -452,89 +403,33 @@ namespace evgen {
 
   simb::MCTruth LightSource::Sample()
   {
-    mf::LogVerbatim("LightSource") << "Light source debug : Shooting at " << fCenter;
+    mf::LogVerbatim("LightSource") << "Light source debug : Shooting at " << fSource.center;
 
-    CLHEP::RandFlat flat(fEngine, -1.0, 1.0);
-    CLHEP::RandGaussQ gauss(fEngine);
+    MaterialPointFilter filter(fGeom.ROOTGeoManager(), fSelectedMaterials);
 
-    MaterialPointFilter filter(fGeom, fSelectedMaterials);
+    LightSourceSample sample = sampleLightSource(fDistributions, fSource, fNMaxF, filter, fEngine);
+    simb::MCTruth const& mct = sample.truth;
 
-    simb::MCTruth mct;
-    mct.SetOrigin(simb::kSingleParticle);
-
-    unsigned long long int const nMax = static_cast<unsigned long long int>(double(fN) * fNMaxF);
-    unsigned long long int fired = 0ULL;
-    while (mct.NParticles() < fN) {
-      if (fired >= nMax) break;
-
-      // Choose momentum (supplied in eV, convert to GeV)
-      double const p =
-        1e-9 * ((fPDist == kGAUS) ? gauss.fire(fP, fSigmaP) : fP + fSigmaP * flat.fire());
-
-      // Choose position
-      ++fired;
-      geo::Point_t x;
-      if (fPointSource) { x = fCenter; }
-      else {
-        if (fPosDist == kGAUS) {
-          x = {gauss.fire(fCenter.X(), fSigmaX),
-               gauss.fire(fCenter.Y(), fSigmaY),
-               gauss.fire(fCenter.Z(), fSigmaZ)};
-        }
-        else {
-          x = {fCenter.X() + fSigmaX * flat.fire(),
-               fCenter.Y() + fSigmaY * flat.fire(),
-               fCenter.Z() + fSigmaZ * flat.fire()};
-        }
-
-        if (!filter.accept(x)) continue;
+    if (fFillTree) {
+      for (int i = 0; i < mct.NParticles(); ++i) {
+        simb::MCParticle const& part = mct.GetParticle(i);
+        fShotPos = part.Position();
+        fShotMom = part.Momentum();
+        fPhotonsGenerated->Fill();
       }
-
-      // Choose time
-      double t;
-      if (fTDist == kGAUS) { t = gauss.fire(fT, fSigmaT); }
-      else {
-        t = fT + fSigmaT * flat.fire();
-      }
-
-      //assume the position is relative to the center of the TPC
-      //x += fTPCCenter;
-
-      fShotPos = TLorentzVector(x.X(), x.Y(), x.Z(), t);
-
-      // Choose angles
-      double costh = flat.fire();
-      double sinth = std::sqrt(1.0 - cet::square(costh));
-      double phi = 2 * M_PI * flat.fire();
-
-      // Generate momentum 4-vector
-
-      fShotMom = TLorentzVector(p * sinth * cos(phi), p * sinth * sin(phi), p * costh, p);
-
-      int trackid = -(mct.NParticles() +
-                      1); // set track id to -i as these are all primary particles and have id <= 0
-      std::string primary("primary");
-      int PDG = 0; //optical photons have PDG 0
-
-      simb::MCParticle part(trackid, PDG, primary);
-      part.AddTrajectoryPoint(fShotPos, fShotMom);
-
-      if (fFillTree) fPhotonsGenerated->Fill();
-
-      mct.Add(part);
     }
 
-    mf::LogInfo("LightSource") << "Generated " << mct.NParticles() << " photons after " << fired
-                               << " tries.";
-    if (mct.NParticles() < fN) {
+    mf::LogInfo("LightSource") << "Generated " << mct.NParticles() << " photons after "
+                               << sample.tries << " tries.";
+    if (mct.NParticles() < fSource.n) {
       // this may mean `NMaxFactor` is too small, or the volume is wrong;
       // or it may be just expected
       mf::LogWarning("LightSource")
-        << "Warning: " << mct.NParticles() << " photons generated after " << fired << " tries, but "
-        << fN << " were requested.";
+        << "Warning: " << mct.NParticles() << " photons generated after " << sample.tries
+        << " tries, but " << fSource.n << " were requested.";
     }
 
-    return mct;
+    return std::move(sample.truth);
   } // LightSource::Sample()
 
   // ---------------------------------------------------------------------------
@@ -567,57 +462,6 @@ namespace evgen {
     throw e << "\n";
 
   } // LightSource::checkMaterials()
-
-  // ---------------------------------------------------------------------------
-  // --- LightSource::MaterialPointFilter
-  // ---------------------------------------------------------------------------
-  LightSource::MaterialPointFilter::MaterialPointFilter(geo::GeometryCore const& geom,
-                                                        std::set<std::string> const& materialNames)
-    : fManager(geom.ROOTGeoManager())
-    , fNavigator(fManager->AddNavigator())
-    , fMaterials(materialNames)
-  {
-    assert(fManager);
-    assert(fNavigator);
-  }
-
-  // ---------------------------------------------------------------------------
-  LightSource::MaterialPointFilter::~MaterialPointFilter()
-  {
-    fManager->RemoveNavigator(fNavigator); // this deletes the navigator
-    fNavigator = nullptr;
-  } // LightSource::MaterialPointFilter::~MaterialPointFilter()
-
-  // ---------------------------------------------------------------------------
-  TGeoMaterial const* LightSource::MaterialPointFilter::materialAt(geo::Point_t const& point)
-  {
-    TGeoNode const* node = fNavigator->FindNode(point.X(), point.Y(), point.Z());
-    return node ? node->GetVolume()->GetMaterial() : nullptr;
-  } // LightSource::MaterialPointFilter::materialAt()
-
-  // ---------------------------------------------------------------------------
-  bool LightSource::MaterialPointFilter::accept(geo::Point_t const& point)
-  {
-    if (fMaterials.empty()) return true;
-    TGeoMaterial const* material = materialAt(point);
-    MF_LOG_TRACE("LightSource") << "Material at " << point << ": "
-                                << (material ? material->GetName() : "not found");
-    return material ? (fMaterials.count(material->GetName()) > 0) : false;
-  } // LightSource::MaterialPointFilter::accept()
-
-  //----------------------------------------------------------------------------
-  bool LightSource::readParametersFromInputFile()
-  {
-    double x, y, z;
-    fInputFile >> x >> y >> z >> fT >> fSigmaX >> fSigmaY >> fSigmaZ >> fSigmaT >> fP >> fSigmaP >>
-      fN;
-    fCenter = {x, y, z};
-    if (!fInputFile.good()) return false;
-
-    std::string dummy;
-    std::getline(fInputFile, dummy); // this can fail for what I care
-    return true;
-  } // LightSource::readParametersFromInputFile()
 
   // ---------------------------------------------------------------------------
 
