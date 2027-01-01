@@ -71,3 +71,16 @@ cet_test(gensingle HANDBUILT
   DATAFILES gensingle_test.fcl
 )
 endif( mrb_build_dir )
+
+#
+# LightSource photon sampling, material filter and steering line tests
+#
+cet_test(LightSourceAlg_test USE_BOOST_UNIT
+  LIBRARIES PRIVATE
+  larsim::EventGenerator_LightSourceAlg
+  larcoreobj::geo_vectors
+  nusimdata::SimulationBase
+  ROOT::Geom
+  ROOT::Physics
+  CLHEP::Random
+)
